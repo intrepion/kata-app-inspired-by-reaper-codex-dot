@@ -13,7 +13,8 @@ function app(Recorder){
  const stream={getTracks:()=>[{stop(){stoppedTracks++;}}]};
  const context={...model,AudioEngine,makeDemo(){},console,Blob,setTimeout,clearTimeout,performance:{now:()=>0},navigator:{mediaDevices:{getUserMedia:async()=>stream}},MediaRecorder:Recorder,window:{MediaRecorder:Recorder,addEventListener(){}},document:{querySelector:element,querySelectorAll:()=>[],addEventListener(){}},requestAnimationFrame(){}};
  let source=readFileSync(new URL('../src/app.js',import.meta.url),'utf8').replace(/^import[^\n]*\n/gm,'');
- source=source.replace('demo();requestAnimationFrame(frame);','');
+ const autoboot=/demo\(\);\s*requestAnimationFrame\(frame\);\s*$/;
+ assert.match(source,autoboot); source=source.replace(autoboot,'');
  source+='\nrender=()=>{};globalThis.testApp={record,importAudio,engine,arm:()=>{armed=state.tracks[0].id;},get:()=>({state,recording,recordPending,busy,cursor})};';
  vm.runInNewContext(source,context);
  return {...context.testApp,element,get stoppedTracks(){return stoppedTracks;}};
