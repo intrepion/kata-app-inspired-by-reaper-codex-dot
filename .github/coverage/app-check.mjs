@@ -133,6 +133,12 @@ test('recording handles denied permission and saves a synthetic take to the arme
   A.equal(e('transport-status').textContent,'RECORDING');
   A.equal(e('record').getAttribute('aria-label'),'Stop recording');
   u.tick();
+  const dragClip=lanes.innerHTML.match(/data-clip="([^"]+)"/)[1];
+  lanes.fire('pointerdown',{
+   target:{dataset:{},closest:()=>({dataset:{clip:dragClip},setPointerCapture(){A.fail('recording must block the drag');}})},
+   pointerId:8,button:0,clientX:20,clientY:20,
+  });
+  e('import').click();
   const before=e('counts').textContent;
   e('delete').click();e('new').click();await e('save').click();
   A.equal(e('counts').textContent,before);A.equal(e('replace-dialog').open,false);
@@ -148,9 +154,11 @@ test('recording handles denied permission and saves a synthetic take to the arme
   const project=JSON.parse(await resolveObjectURL(u.downloaded[0][1]).text());
   A.equal(project.clips.find(c=>c.name.includes('Microphone')).trackId,id);
   ctx.next=buffer(1,1,100);
-  await e('record').click();await e('record').click();await active.finished;
+  await e('record').click();e('stop').click();await active.finished;
   A.match(e('notice').textContent,/Take was too short/);
   A.match(e('counts').textContent,/7 clips/);
+  await e('record').click();await e('record').click();await active.finished;
+  A.match(e('notice').textContent,/Take was too short/);
  }finally{
   if(active?.state==='recording'){active.stop();await active.finished;}
   if(former)Object.defineProperty(navigator,'mediaDevices',former);else delete navigator.mediaDevices;
@@ -215,7 +223,7 @@ test('unsnapped lane drops transfer a clip and warn before unsaved navigation',a
  e('snap').click();
  const clipEl={dataset:{clip},style:{},classList:{add(){}},setPointerCapture(){}};
  lanes.fire('pointerdown',{target:{dataset:{},closest:()=>clipEl},button:0,clientX:40,clientY:20,pointerId:1});
- lanes.fire('pointermove',{clientX:51,clientY:140});lanes.fire('pointerup');
+ lanes.fire('pointermove',{clientX:48,clientY:100});lanes.fire('pointermove',{clientX:51,clientY:140});lanes.fire('pointerup');
  A.ok(Math.abs(Number.parseFloat(clipEl.style.left)-11)<.05);
  unload();A.equal(prevented,1);
  await u.capture(()=>e('save').click());
@@ -238,3 +246,148 @@ test('a loud mix warns about clipping, and failed export leaves project usable',
  A.match(e('counts').textContent,/6 clips/);
 });
 after(()=>fs.writeFileSync('stage/ui.json',JSON.stringify(globalThis.__coverage__??{})));
+
+test('fresh projects, canceled file pickers, and empty timelines remain usable',async()=>{
+ const u=await boot(),{e}=u;
+ const project=e('project-file');project.files=[];await project.fire('change');
+ const before=e('selection-summary').textContent;
+ e('new').click();e('cancel-replace').click();A.equal(e('selection-summary').textContent,before);
+ e('new').click();e('confirm-replace').click();
+ for(const button of ['split','duplicate','delete'])A.equal(e(button).disabled,true);
+ for(const key of ['s','d','Delete'])u.key(key);
+ u.key('z',{ctrlKey:true});u.key('z',{ctrlKey:true,shiftKey:true});
+ A.match(e('counts').textContent,/0 clips/);
+ e('session-name').value='!!!';e('session-name').fire('change');
+ await u.capture(()=>e('save').click());
+ const [name,url]=u.downloaded[0];A.equal(name,'Trackstead.trackstead');
+ const raw=await resolveObjectURL(url).text();
+ project.files=[{size:81*1024*1024,text:async()=>A.fail('oversized project read')}];await project.fire('change');
+ A.match(e('notice').textContent,/80 MB/);
+ project.files=[{size:raw.length,text:async()=>raw}];await project.fire('change');
+ A.match(e('notice').textContent,/Project opened/);
+ A.match(e('counts').textContent,/0 clips/);
+});
+
+test('keyboard timeline navigation, trim guard cases, and pause preserve the session',async()=>{
+ const u=await boot(),{e,ctx}=u, lanes=e('lanes');
+ const initial=e('time').textContent;
+ e('ruler').fire('keydown',{key:'Tab',preventDefault(){A.fail('Tab should not seek');}});
+ A.equal(e('time').textContent,initial);
+ e('ruler').fire('keydown',{key:'ArrowRight'});A.notEqual(e('time').textContent,initial);
+ e('ruler').fire('keydown',{key:'ArrowLeft'});A.equal(e('time').textContent,initial);
+ lanes.fire('click');lanes.fire('pointermove',{clientX:100,clientY:20});lanes.fire('pointerup');
+ await e('play').click();ctx.currentTime=1;u.tick();
+ e('split').click();A.match(e('counts').textContent,/7 clips/);
+ e('home').click();A.equal(e('time').textContent,initial);
+ e('ruler').fire('click',{clientX:480*48});
+ await e('play').click();u.tick();A.equal(e('time').textContent,initial);
+ await e('play').click();A.equal(e('transport-status').textContent,'STOPPED');
+});
+
+test('import and open enforce decoded audio constraints without changing the open timeline',async()=>{
+ const u=await boot(),{e,ctx}=u;
+ const audio=e('audio-file'),project=e('project-file');
+ const importFile=async()=>{audio.files=[{name:'Sample.wav',size:44,arrayBuffer:async()=>new ArrayBuffer(44)}];await audio.fire('change');};
+ const size=e('counts').textContent;
+ e('ruler').fire('click',{clientX:298*48});ctx.next=buffer(1,400,100);
+ await importFile();A.match(e('notice').textContent,/beyond the 5 minute/);A.equal(e('counts').textContent,size);
+ e('home').click();
+ await u.capture(()=>e('save').click());
+ const original=JSON.parse(await resolveObjectURL(u.downloaded[0][1]).text());
+ async function open(raw){
+  const text=JSON.stringify(raw);project.files=[{size:text.length,text:async()=>text}];await project.fire('change');
+ }
+ ctx.next=buffer(1,1300,10);await open(original);A.match(e('notice').textContent,/memory limits/);
+ ctx.next=buffer(3,200,10);await open(original);A.match(e('notice').textContent,/memory limits/);
+ ctx.next=buffer(2,1200,10);
+ const crowded=structuredClone(original);
+ crowded.sources=Array.from({length:5},(_,i)=>({...crowded.sources[0],id:'take'+i}));
+ crowded.clips.forEach(c=>{c.sourceId='take0';});
+ await open(crowded);A.match(e('notice').textContent,/memory limits/);
+ crowded.sources.pop();await open(crowded);A.match(e('notice').textContent,/Project opened/);
+ ctx.next=buffer(1,200,100);
+ await importFile();A.match(e('notice').textContent,/Session memory limit/);
+ ctx.next=buffer(1,2000,100);
+ const packed=structuredClone(original);
+ packed.clips=Array.from({length:120},(_,i)=>({...packed.clips[0],id:'clip'+i}));
+ await open(packed);A.match(e('counts').textContent,/120 clips/);
+ await importFile();A.match(e('notice').textContent,/120 clip limit/);
+ e('duplicate').click();A.match(e('notice').textContent,/session limit/);
+ e('ruler').fire('click',{clientX:240});e('split').click();A.match(e('notice').textContent,/120 clips/);
+});
+
+test('while awaiting a local decode, input handlers cannot interrupt the pending import',async()=>{
+ const u=await boot(),{e,ctx}=u,lanes=e('lanes');
+ let decode, called=0;
+ ctx.decodeAudioData=()=>new Promise(resolve=>{decode=resolve;called++;});
+ const file=e('audio-file');file.onclick=()=>{called+=100;};
+ e('import').click();A.equal(called,100);
+ file.files=[{name:'Loading.wav',size:44,arrayBuffer:async()=>new ArrayBuffer(44)}];
+ const pending=file.fire('change');await Promise.resolve();
+ A.equal(typeof decode,'function');
+ const initial=e('time').textContent;const count=e('counts').textContent;
+ e('import').click();const duplicateImport=file.fire('change');await duplicateImport;
+ await e('record').click();await e('play').click();
+ e('home').click();e('ruler').fire('keydown',{key:'ArrowRight'});u.key('z',{ctrlKey:true});
+ e('new').click();
+ e('lanes').fire('click',{target:{closest:()=>({dataset:{action:'arm'}})}});
+ await e('export').click();await e('save').click();
+ A.equal(called,101);A.equal(e('time').textContent,initial);A.equal(e('counts').textContent,count);
+ A.equal(e('replace-dialog').open,false);A.deepEqual(u.downloaded,[]);
+ decode(buffer(1,200,100));await pending;
+ A.match(e('counts').textContent,/7 clips/);
+});
+
+test('checkpoint history is bounded and repairs selection when an added track is undone',async()=>{
+ const u=await boot(),{e}=u;
+ u.tick();A.equal(e('transport-status').textContent,'');
+ const existing=e('lanes').innerHTML.match(/data-track="([^"]+)"/)[1];
+ const arm=id=>e('lanes').fire('click',{target:{closest:()=>({dataset:{id,action:'arm'}})}});
+ arm(existing);
+
+ e('session-name').value='Renamed';e('session-name').fire('change');
+ const selected=e('selection-summary').textContent;
+ u.key('z',{ctrlKey:true});A.equal(e('selection-summary').textContent,selected);
+ A.match(e('lanes').innerHTML,/aria-label="Arm Soft rhythm for recording" aria-pressed="true"/);
+ e('add').click();await u.capture(()=>e('save').click());
+ const snap=JSON.parse(await resolveObjectURL(u.downloaded[0][1]).text());
+ const added=snap.tracks.at(-1).id;
+ e('lanes').fire('click',{target:{closest:()=>({dataset:{action:'arm',id:added}})}});
+ e('undo').click();
+ A.match(e('counts').textContent,/4 tracks/);
+ await e('record').click();A.match(e('notice').textContent,/Arm a track/);
+ for(let i=0;i<62;i++){e('session-name').value='Revision '+i;e('session-name').fire('change');}
+ for(let i=0;i<60;i++)e('undo').click();
+ A.equal(e('session-name').value,'Revision 1');A.equal(e('undo').disabled,true);
+});
+
+test('recording at the session limit does not request a microphone',async()=>{
+ const u=await boot(),{e}=u, lanes=e('lanes');
+ const id=lanes.innerHTML.match(/data-track="([^"]+)"/)[1];
+ lanes.fire('click',{target:{closest:s=>s==='[data-action]'?{dataset:{id,action:'arm'}}:null}});
+ const previous=Object.getOwnPropertyDescriptor(navigator,'mediaDevices');
+ Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:()=>A.fail('session limit must precede permission request')}});
+ window.MediaRecorder=class {};
+ try{
+  e('ruler').fire('click',{clientX:310*48});
+  await e('record').click();
+  A.match(e('notice').textContent,/Session limit reached/);
+  A.match(e('counts').textContent,/6 clips/);
+ }finally{
+  if(previous)Object.defineProperty(navigator,'mediaDevices',previous);else delete navigator.mediaDevices;
+ }
+});
+
+test('keyboard playback and a failed loop restart give useful transport feedback',async()=>{
+ const u=await boot(),{e,ctx}=u;
+ u.key(' ',{code:'Space'});
+ await new Promise(resolve=>setImmediate(resolve));
+ A.equal(e('transport-status').textContent,'PLAYING');
+ e('loop').click();
+ ctx.resume=async()=>{throw new Error('Audio device became unavailable');};
+ ctx.currentTime=60;u.tick();
+ await new Promise(resolve=>setImmediate(resolve));
+ A.match(e('notice').textContent,/Audio device became unavailable/);
+ e('stop').click();
+ A.equal(e('transport-status').textContent,'STOPPED');
+});
