@@ -11,6 +11,7 @@ try {
  const run=(args)=>execFileSync(process.execPath,args,{cwd:work,env,stdio:'inherit'});
  run(['make-stage.cjs']);run(['--test','stage/suite.mjs']);run(['--test','app-check.mjs']);run(['merge-report.cjs']);
  const report=readFileSync(join(work,'stage','report.json'),'utf8');
+ if(process.argv[2])writeFileSync(resolve(process.argv[2]),readFileSync(join(work,'stage','report-map.json')));
  process.stdout.write(report);writeFileSync(join(__dirname,'coverage-report.json'),report);
 } finally {
  const dir=realpathSync(work);
